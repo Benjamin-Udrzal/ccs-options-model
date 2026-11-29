@@ -7,6 +7,10 @@ holding" or "consider closing" for each — purely advisory, this never touches 
 itself. You'd act on a recommendation the same way as any other close, via the existing
 "closed <strike> <ticker> <profit>" Telegram command.
 
+EXPIRY RULE: independently of the model, any open position whose short (first-expiring) call has
+EXPIRY_CLOSE_TRADING_DAYS or fewer US market days left is always advised to close, even if it
+can't be scored (missing prices, IV etc.).
+
 WHY THIS NEEDS ITS OWN STATE FILE: the model needs each position's peak P&L so far and its
 P&L 1/3 days ago, but the tracker sheet doesn't store daily history (only entry and exit).
 Rather than changing the sheet schema or the existing alert/import scripts, this keeps its
@@ -32,12 +36,66 @@ import requests
 import gspread
 import joblib
 import pandas as pd
+from dateutil.easter import easter
 from polygon import RESTClient
 
 from hold_close_features import compute_snapshot_features, find_option_contract, get_daily_close, get_stock_close, calculate_iv_and_greeks, MODEL_FEATURES
 
 STATE_PATH = os.path.join("hold_close_data", "position_pnl_history.json")
 SHEET_TAB_NAME = "Open Positions"
+# Always advise closing once the short call has this many US market days (or fewer) left.
+# Days are counted AFTER today, up to and including expiry day: for a normal Friday expiry
+# the rule first triggers on the Tuesday (Wed, Thu, Fri = 3).
+EXPIRY_CLOSE_TRADING_DAYS = 3
+
+
+def us_market_holidays(year):
+    """Regular full-day NYSE holidays for `year` (valid from 2022). One-off closures, such as a
+    national day of mourning, can't be predicted and aren't included."""
+    def nth_weekday(month, weekday, n):  # Monday = 0
+        first = datetime.date(year, month, 1)
+        return first + datetime.timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+
+    def observed(day):  # Saturday holiday -> Friday, Sunday holiday -> Monday
+        return day + datetime.timedelta(days={5: -1, 6: 1}.get(day.weekday(), 0))
+
+    june_1 = datetime.date(year, 6, 1)
+    memorial_day = june_1 - datetime.timedelta(days=june_1.weekday() or 7)  # last Monday of May
+    holidays = {
+        nth_weekday(1, 0, 3),                            # Martin Luther King Jr. Day
+        nth_weekday(2, 0, 3),                            # Presidents' Day
+        easter(year) - datetime.timedelta(days=2),       # Good Friday
+        memorial_day,
+        observed(datetime.date(year, 6, 19)),            # Juneteenth
+        observed(datetime.date(year, 7, 4)),             # Independence Day
+        nth_weekday(9, 0, 1),                            # Labor Day
+        nth_weekday(11, 3, 4),                           # Thanksgiving
+        observed(datetime.date(year, 12, 25)),           # Christmas
+    }
+    new_year = datetime.date(year, 1, 1)
+    if new_year.weekday() != 5:  # NYSE doesn't move a Saturday New Year's Day to Friday
+        holidays.add(observed(new_year))
+    return holidays
+
+
+def trading_days_until(today, expiry):
+    """Number of US market days after `today`, up to and including `expiry`.
+    0 on expiry day itself, and also 0 if expiry has already passed."""
+    count, day = 0, today
+    while day < expiry:
+        day += datetime.timedelta(days=1)
+        if day.weekday() < 5 and day not in us_market_holidays(day.year):
+            count += 1
+    return count
+
+
+def expiry_text(r, today):
+    if datetime.date.fromisoformat(str(r["short_call_expiry"])) < today:
+        return "short call expiry date has PASSED"
+    days = r["trading_days_left"]
+    if days == 0:
+        return "no market days left after today before short call expiry"
+    return f"{days} market day(s) left to short call expiry"
 
 
 def find_latest_model(search_root):
@@ -74,18 +132,30 @@ def get_open_positions(sheet):
     return [r for r in records if str(r.get("Status", "")).strip().lower() == "open"]
 
 
+def contract_matches_expiry(option_ticker, expiry):
+    """True if a Polygon option ticker is for `expiry`. The ticker ends in YYMMDD, C or P, then
+    an 8-digit strike, e.g. O:AAPL261218C00150000."""
+    return option_ticker[-15:-9] == expiry.strftime("%y%m%d")
+
+
 def get_or_init_entry_data(client, state, position_id, record):
-    """Fetch and cache entry-day stock price + IV for a position the first time it's seen.
-    On later days, reuses the cached values instead of re-fetching (they never change)."""
-    if position_id in state and "entry_underlying_price" in state[position_id]:
-        e = state[position_id]
-        return e["entry_underlying_price"], e["entry_front_iv"], e["entry_back_iv"], e["front_ticker"], e["back_ticker"]
+    """Fetch and cache entry-day stock price + IV for a position. The cache is only reused once
+    all five values are filled in AND both saved contracts match the sheet's expiry dates.
+    Otherwise they're looked up again on this run."""
+    front_expiry = datetime.date.fromisoformat(str(record["Short Call Expiry"]))
+    back_expiry = datetime.date.fromisoformat(str(record["Long Call Expiry"]))
+    cached = state.get(position_id, {})
+    keys = ("entry_underlying_price", "entry_front_iv", "entry_back_iv", "front_ticker", "back_ticker")
+    legs = (("front_ticker", "entry_front_iv", front_expiry), ("back_ticker", "entry_back_iv", back_expiry))
+    wrong_legs = [(t, iv) for t, iv, expiry in legs
+                  if cached.get(t) and not contract_matches_expiry(cached[t], expiry)]
+
+    if not wrong_legs and all(cached.get(k) is not None for k in keys):
+        return tuple(cached[k] for k in keys)
 
     ticker = record["Ticker"]
     strike = float(record["Strike"])
     entry_date = datetime.date.fromisoformat(str(record["Date Opened"]))
-    front_expiry = datetime.date.fromisoformat(str(record["Short Call Expiry"]))
-    back_expiry = datetime.date.fromisoformat(str(record["Long Call Expiry"]))
 
     front_ticker = find_option_contract(client, ticker, strike, front_expiry, "call")
     back_ticker = find_option_contract(client, ticker, strike, back_expiry, "call")
@@ -101,12 +171,21 @@ def get_or_init_entry_data(client, state, position_id, record):
         back_T = max((back_expiry - entry_date).days, 0) / 365
         entry_back_iv = calculate_iv_and_greeks(entry_stock, strike, back_T, entry_back_price, "c")["implied_volatility"]
 
-    state.setdefault(position_id, {})
-    state[position_id].update({
-        "entry_underlying_price": entry_stock, "entry_front_iv": entry_front_iv, "entry_back_iv": entry_back_iv,
-        "front_ticker": front_ticker, "back_ticker": back_ticker,
-    })
-    return entry_stock, entry_front_iv, entry_back_iv, front_ticker, back_ticker
+    fetched = dict(zip(keys, (entry_stock, entry_front_iv, entry_back_iv, front_ticker, back_ticker)))
+
+    # Only change the cache after the lookups above have run without raising.
+    entry = state.setdefault(position_id, {})
+    if wrong_legs:
+        # A saved contract doesn't match the sheet: drop it and its IV, plus the P&L history,
+        # which was calculated from the wrong contract's prices.
+        for ticker_key, iv_key in wrong_legs:
+            entry[ticker_key] = entry[iv_key] = None
+        entry.pop("history", None)
+    for key, value in fetched.items():
+        # A blank result never overwrites a good value saved earlier.
+        if value is not None or entry.get(key) is None:
+            entry[key] = value
+    return tuple(entry[k] for k in keys)
 
 
 def fmt_money(value):
@@ -115,11 +194,12 @@ def fmt_money(value):
     return f"{sign}${abs(value):,.2f}"
 
 
-def format_recommendations_message(recommendations, skipped=None):
+def format_recommendations_message(recommendations, skipped=None, today=None):
     """The daily digest: EVERY open position, one line each, grouped into close / keep /
     couldn't assess (with a short reason). Positions flagged for closing ALSO get their own
     detailed alert (format_close_alert_message)."""
     skipped = skipped or []
+    today = today or datetime.date.today()
     total = len(recommendations) + len(skipped)
     if total == 0:
         return "📋 <b>Hold/Close Check</b>\n\nNo open positions to check today."
@@ -132,9 +212,16 @@ def format_recommendations_message(recommendations, skipped=None):
     if close_recs:
         lines.append(f"⚠️ <b>Consider closing ({len(close_recs)}) — details in the alert below:</b>")
         for r in close_recs:
+            strike_text = f"strike ${r['strike']:.2f}" if r["strike"] is not None else "strike ?"
+            details = []
+            if r["forced_by_expiry"]:
+                details.append(f"⏰ EXPIRY RULE: {expiry_text(r, today)}")
+            details.append(f"current P&L {fmt_money(r['mtm_pnl'])}" if r["mtm_pnl"] is not None
+                           else "current P&L unavailable")
+            details.append(f"close confidence {r['close_probability']:.0%}"
+                           if r["close_probability"] is not None else "no model score")
             lines.append(
-                f"• {r['ticker']} strike ${r['strike']:.2f} (expiry {r['short_call_expiry']}) — "
-                f"current P&L {fmt_money(r['mtm_pnl'])}, close confidence {r['close_probability']:.0%}"
+                f"• {r['ticker']} {strike_text} (expiry {r['short_call_expiry']}) — " + ", ".join(details)
             )
         lines.append("")
 
@@ -166,32 +253,56 @@ def format_close_alert_message(close_recs, today):
     if not close_recs:
         return None
 
-    # Most confident first
-    close_recs = sorted(close_recs, key=lambda r: r["close_probability"], reverse=True)
+    # Expiry-rule positions first (most urgent first), then model-only ones, most confident first
+    close_recs = sorted(close_recs, key=lambda r: (
+        not r["forced_by_expiry"],
+        r["trading_days_left"] if r["forced_by_expiry"] else 0,
+        -(r["close_probability"] or 0),
+    ))
 
     blocks = [f"🚨 <b>CLOSE ALERT — {today.isoformat()}</b>\n"
-              f"{len(close_recs)} position(s) the model says to close today:"]
+              f"{len(close_recs)} position(s) to close today:"]
 
     for i, r in enumerate(close_recs, start=1):
-        reason = "Lock in profit" if r["mtm_pnl"] > 0 else "Limit the loss"
-        profit_cmd = f"{r['mtm_pnl']:.2f}"
-        # Only mention the peak if the position has actually been in profit; "peak: -$45" is noise.
-        # (It's the best P&L seen on days this check ran, so it can understate the true intraday peak.)
-        peak_text = f"  |  Peak P&L seen: {fmt_money(r['peak_mtm_pnl'])}" if r["peak_mtm_pnl"] > 0 else ""
-        blocks.append(
-            f"<b>{i}. {r['ticker']}</b> — strike ${r['strike']:.2f}  ({reason})\n"
-            f"   Close confidence: <b>{r['close_probability']:.0%}</b>\n"
-            f"   Cashflow if closed now: <b>{fmt_money(r['exit_cashflow_today'])}</b>"
-            f" (sell long call, buy back short call)\n"
-            f"   Expected profit: <b>{fmt_money(r['mtm_pnl'])}</b>"
-            f" (entry cashflow {fmt_money(r['entry_cashflow'])})\n"
-            f"   Short call expiry: {r['short_call_expiry']}  |  Long call expiry: {r['long_call_expiry']}\n"
-            f"   Opened {r['date_opened']} ({r['days_held']} days ago){peak_text}\n"
-            f"   Once closed, reply: <code>closed {r['strike']:g} {r['ticker']} {profit_cmd}</code>"
-            f" (swap in your actual profit)"
-        )
+        if r["forced_by_expiry"]:
+            reason = "Expiry rule"
+        else:
+            reason = "Lock in profit" if r["mtm_pnl"] > 0 else "Limit the loss"
+        strike_text = f"strike ${r['strike']:.2f}" if r["strike"] is not None else "strike ?"
+        lines = [f"<b>{i}. {r['ticker']}</b> — {strike_text}  ({reason})"]
 
-    blocks.append("<i>Based on today's closing prices; actual fills will differ.</i>")
+        if r["forced_by_expiry"]:
+            lines.append(f"   ⏰ <b>MUST CLOSE: {expiry_text(r, today)}</b>")
+
+        if r["close_probability"] is None:
+            lines.append(f"   No model score: {r['unscored_reason']}")
+        else:
+            disagrees = "" if r["model_recommend_close"] else " (model alone would keep holding)"
+            lines.append(f"   Close confidence: <b>{r['close_probability']:.0%}</b>{disagrees}")
+
+        if r["mtm_pnl"] is None:
+            lines.append("   Cashflow and profit unavailable: check live prices with your broker")
+        else:
+            lines.append(f"   Cashflow if closed now: <b>{fmt_money(r['exit_cashflow_today'])}</b>"
+                         f" (sell long call, buy back short call)")
+            lines.append(f"   Expected profit: <b>{fmt_money(r['mtm_pnl'])}</b>"
+                         f" (entry cashflow {fmt_money(r['entry_cashflow'])})")
+
+        lines.append(f"   Short call expiry: {r['short_call_expiry']}  |  Long call expiry: {r['long_call_expiry']}")
+
+        if r["days_held"] is not None:
+            # Only mention the peak if the position has actually been in profit; "peak: -$45" is noise.
+            # (It's the best P&L seen on days this check ran, so it can understate the true intraday peak.)
+            peak_text = f"  |  Peak P&L seen: {fmt_money(r['peak_mtm_pnl'])}" if r["peak_mtm_pnl"] > 0 else ""
+            lines.append(f"   Opened {r['date_opened']} ({r['days_held']} days ago){peak_text}")
+
+        strike_cmd = f"{r['strike']:g}" if r["strike"] is not None else "STRIKE"
+        profit_cmd = f"{r['mtm_pnl']:.2f}" if r["mtm_pnl"] is not None else "PROFIT"
+        lines.append(f"   Once closed, reply: <code>closed {strike_cmd} {r['ticker']} {profit_cmd}</code>"
+                     f" (swap in your actual profit)")
+        blocks.append("\n".join(lines))
+
+    blocks.append("<i>Any prices shown are today's closing prices; actual fills will differ.</i>")
     return "\n\n".join(blocks)
 
 
@@ -254,7 +365,8 @@ def describe_missing_features(missing_features):
 def check_open_positions(polygon_api_key, sheet, pipeline, metadata, state, today=None):
     """Core logic, kept separate from main() so it's testable without real API calls. Returns
     (recommendations list, skipped list, updated state). Every open row ends up in exactly one
-    of the first two lists; `skipped` entries carry a short plain-English `reason`."""
+    of the first two lists; `skipped` entries carry a short plain-English `reason`. Rows caught
+    by the expiry rule always go in recommendations, with None for anything unavailable."""
     today = today or datetime.date.today()
     client = RESTClient(polygon_api_key, retries=5)
     features_needed = metadata["features"]
@@ -264,15 +376,37 @@ def check_open_positions(polygon_api_key, sheet, pipeline, metadata, state, toda
     skipped = []
 
     for record in open_positions:
-        def skip(reason):
+        # Expiry rule: worked out first, from the expiry date alone, so that nothing which fails
+        # further down can stop the close advice.
+        try:
+            trading_days_left = trading_days_until(
+                today, datetime.date.fromisoformat(str(record["Short Call Expiry"])))
+        except (KeyError, TypeError, ValueError):
+            trading_days_left = None
+        forced_by_expiry = (trading_days_left is not None
+                            and trading_days_left <= EXPIRY_CLOSE_TRADING_DAYS)
+
+        def skip(reason, pnl_details=None):
             print(f"  WARNING: {record.get('Ticker')} {record.get('Strike')} — {reason}; skipping.")
             try:
                 strike_val = float(record.get("Strike"))
             except (TypeError, ValueError):
                 strike_val = None
-            skipped.append({
+            entry = {
                 "ticker": record.get("Ticker"), "strike": strike_val,
-                "short_call_expiry": record.get("Short Call Expiry"), "reason": reason,
+                "short_call_expiry": record.get("Short Call Expiry"),
+            }
+            if not forced_by_expiry:
+                skipped.append({**entry, "reason": reason})
+                return
+            recommendations.append({
+                **entry, "recommend_close": True, "forced_by_expiry": True,
+                "trading_days_left": trading_days_left, "unscored_reason": reason,
+                "close_probability": None, "model_recommend_close": None,
+                "long_call_expiry": record.get("Long Call Expiry"),
+                "mtm_pnl": None, "date_opened": None, "days_held": None, "entry_cashflow": None,
+                "exit_cashflow_today": None, "peak_mtm_pnl": None,
+                **(pnl_details or {}),
             })
 
         try:
@@ -342,19 +476,9 @@ def check_open_positions(polygon_api_key, sheet, pipeline, metadata, state, toda
         # One entry per date: earlier dates are kept, any previous reading for today is replaced.
         state[position_id]["history"] = history + [{"date": today_key, "mtm_pnl": feats["mtm_pnl"]}]
 
-        row_df = pd.DataFrame([{f: feats.get(f) for f in features_needed}])
-        if row_df.isna().any(axis=None):
-            missing_features = [f for f in features_needed if pd.isna(row_df[f].iloc[0])]
-            skip(describe_missing_features(missing_features))
-            continue
-
-        close_probability = pipeline.predict_proba(row_df[features_needed])[0, 1]
-        recommendations.append({
-            "ticker": ticker, "strike": strike, "short_call_expiry": record["Short Call Expiry"],
-            "mtm_pnl": feats["mtm_pnl"], "close_probability": float(close_probability),
-            "recommend_close": bool(close_probability > 0.5),
-            # Extra detail for the close alert (none of this feeds the model):
-            "long_call_expiry": record["Long Call Expiry"],
+        # Extra detail for the close alert (none of this feeds the model):
+        pnl_details = {
+            "mtm_pnl": feats["mtm_pnl"],
             "date_opened": entry_date.isoformat(),
             "days_held": feats["days_held"],
             "entry_cashflow": entry_cashflow,
@@ -363,6 +487,25 @@ def check_open_positions(polygon_api_key, sheet, pipeline, metadata, state, toda
             # the short (front) call. Expected profit (mtm_pnl) = entry_cashflow + this.
             "exit_cashflow_today": round(100 * (back_today - front_today), 2),
             "peak_mtm_pnl": feats["peak_mtm_pnl_so_far"],
+        }
+
+        row_df = pd.DataFrame([{f: feats.get(f) for f in features_needed}])
+        if row_df.isna().any(axis=None):
+            missing_features = [f for f in features_needed if pd.isna(row_df[f].iloc[0])]
+            skip(describe_missing_features(missing_features), pnl_details)
+            continue
+
+        close_probability = pipeline.predict_proba(row_df[features_needed])[0, 1]
+        model_recommend_close = bool(close_probability > 0.5)
+        recommendations.append({
+            "ticker": ticker, "strike": strike, "short_call_expiry": record["Short Call Expiry"],
+            "long_call_expiry": record["Long Call Expiry"],
+            "close_probability": float(close_probability),
+            "model_recommend_close": model_recommend_close,
+            "forced_by_expiry": forced_by_expiry,
+            "trading_days_left": trading_days_left,
+            "recommend_close": model_recommend_close or forced_by_expiry,
+            **pnl_details,
         })
 
     return recommendations, skipped, state
@@ -391,30 +534,34 @@ def main():
     gc = gspread.service_account_from_dict(json.loads(service_account_json))
     sheet = gc.open_by_key(sheet_id)
 
+    today = datetime.date.today()
     state = load_state()
-    recommendations, skipped, state = check_open_positions(polygon_api_key, sheet, pipeline, metadata, state)
+    recommendations, skipped, state = check_open_positions(polygon_api_key, sheet, pipeline, metadata, state,
+                                                           today=today)
     save_state(state)
 
     close_recs = [r for r in recommendations if r["recommend_close"]]
+    scored_count = sum(r["close_probability"] is not None for r in recommendations)
+    forced_count = sum(r["forced_by_expiry"] for r in recommendations)
 
     # Wrapped so a Telegram/formatting problem can't make the script exit non-zero — the
     # position history was already saved above, and a failed run could skip the workflow's
     # commit step and lose a day of history.
     try:
         # 1. The daily digest (every open position, one line each)
-        send_telegram_message(bot_token, chat_id, format_recommendations_message(recommendations, skipped))
+        send_telegram_message(bot_token, chat_id, format_recommendations_message(recommendations, skipped, today))
 
         # 2. A separate, detailed alert — only on days something should be closed. Sent last so
         #    it's the message you see at the bottom of the chat.
-        close_alert = format_close_alert_message(close_recs, datetime.date.today())
+        close_alert = format_close_alert_message(close_recs, today)
         if close_alert:
             send_telegram_message(bot_token, chat_id, close_alert)
     except Exception as e:
         print(f"WARNING: Telegram message failed, but position history was saved. Error: {e}")
 
     print(f"Checked {len(recommendations) + len(skipped)} open position(s): "
-          f"{len(recommendations)} assessed ({len(close_recs)} recommended for closing), "
-          f"{len(skipped)} could not be assessed.")
+          f"{scored_count} scored by the model, {len(close_recs)} recommended for closing "
+          f"({forced_count} by the expiry rule), {len(skipped)} could not be assessed.")
 
 
 if __name__ == "__main__":
