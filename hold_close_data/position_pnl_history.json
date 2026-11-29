@@ -302,10 +302,10 @@
   },
   "SPY|2026-11-13|750.0": {
     "entry_underlying_price": 754.37,
-    "entry_front_iv": null,
-    "entry_back_iv": null,
-    "front_ticker": "O:B1SPY261204C00750000",
-    "back_ticker": "O:B1SPY261218C00750000"
+    "entry_front_iv": 0.13403507212796087,
+    "entry_back_iv": 0.14058596213211658,
+    "front_ticker": "O:SPY261204C00750000",
+    "back_ticker": "O:SPY261218C00750000"
   },
   "HYG|2026-11-13|77.0": {
     "entry_underlying_price": 76.94,
