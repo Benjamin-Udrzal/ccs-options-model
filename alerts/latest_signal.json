@@ -1,5 +1,15 @@
 {
-  "date": "2026-11-29",
-  "sent_at": 1795947009.344346,
-  "positions": []
+  "date": "2026-11-30",
+  "sent_at": 1796060846.838921,
+  "positions": [
+    {
+      "ticker": "EEM",
+      "strike": 60.0,
+      "short_call_expiry": "2026-12-18",
+      "long_call_expiry": "2027-01-08",
+      "day_1_cashflow": -23.2,
+      "entry_price_source": "last_trade_plus_spread",
+      "day_1_cashflow_mid": null
+    }
+  ]
 }

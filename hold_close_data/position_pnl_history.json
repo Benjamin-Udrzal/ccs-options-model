@@ -305,7 +305,13 @@
     "entry_front_iv": 0.13403507212796087,
     "entry_back_iv": 0.14058596213211658,
     "front_ticker": "O:SPY261204C00750000",
-    "back_ticker": "O:SPY261218C00750000"
+    "back_ticker": "O:SPY261218C00750000",
+    "history": [
+      {
+        "date": "2026-11-30",
+        "mtm_pnl": 2.0
+      }
+    ]
   },
   "HYG|2026-11-13|77.0": {
     "entry_underlying_price": 76.94,
